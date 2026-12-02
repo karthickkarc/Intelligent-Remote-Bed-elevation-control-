@@ -1,8 +1,4 @@
-/*
-  Intelligent Remote Bed Elevation Control System  (SIMULATION PROJECT - not a medical device)
-  ESP32 DevKit V1 | SG90 | SSD1306 | 3 buttons | pot | buzzer | 2 LEDs | MQTT
-  Patient conditions are SIMULATED values chosen on the dashboard, not real measurements.
-*/
+
 #include <WiFi.h>
 #include <PubSubClient.h>
 #include <Wire.h>
