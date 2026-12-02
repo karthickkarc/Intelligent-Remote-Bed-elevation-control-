@@ -1,0 +1,214 @@
+/*
+  Intelligent Remote Bed Elevation Control System  (SIMULATION PROJECT - not a medical device)
+  ESP32 DevKit V1 | SG90 | SSD1306 | 3 buttons | pot | buzzer | 2 LEDs | MQTT
+  Patient conditions are SIMULATED values chosen on the dashboard, not real measurements.
+*/
+#include <WiFi.h>
+#include <PubSubClient.h>
+#include <Wire.h>
+#include <Adafruit_GFX.h>
+#include <Adafruit_SSD1306.h>
+#include <ESP32Servo.h>
+#include "config.h"
+
+#if ESP_ARDUINO_VERSION_MAJOR >= 3
+  #define BUZ_INIT()  ledcAttach(PIN_BUZZER, 2000, 8)
+  #define BUZ_TONE(f) ledcWriteTone(PIN_BUZZER, f)
+#else
+  #define BUZ_INIT()  do { ledcSetup(6, 2000, 8); ledcAttachPin(PIN_BUZZER, 6); } while (0)
+  #define BUZ_TONE(f) ledcWriteTone(6, f)
+#endif
+
+enum Mode { M_MANUAL, M_SLEEP, M_BREATH, M_EMERG };
+enum Cond { C_NORMAL, C_BREATH, C_EMERG };
+const char* MODE_NAME[] = { "MANUAL", "SLEEPING", "BREATHING", "EMERGENCY" };
+const char* COND_NAME[] = { "NORMAL", "BREATHING", "EMERGENCY" };
+
+Adafruit_SSD1306 display(128, 64, &Wire, -1);
+Servo servo;
+WiFiClient net;
+PubSubClient mqtt(net);
+
+int curAngle = 0, target = 0, speedLevel = DEFAULT_SPEED;
+Mode mode = M_MANUAL;
+Cond cond = C_NORMAL;
+bool autoMode = false, manualEmerg = false, moving = false, dirty = true;
+char msg[24] = "Ready";
+unsigned long lastStep = 0, lastPub = 0, lastDisp = 0, lastNet = 0, beepUntil = 0, lastPot = 0;
+int potAnchor = 0;
+float potFilt = 0;
+char base[48], tStatus[64], tOnline[64], tCmd[64];
+
+bool emergencyActive() { return manualEmerg || (autoMode && cond == C_EMERG); }
+void setMsg(const char* m) { strncpy(msg, m, sizeof(msg) - 1); msg[sizeof(msg) - 1] = 0; dirty = true; }
+void reject(const char* why) { setMsg(why); beepUntil = millis() + 120; Serial.printf("REJECT: %s\n", why); }
+
+// ---------- command layer (all sources go through here) ----------
+bool guardManual() {
+  if (emergencyActive()) { reject("Blocked:EMERGENCY"); return false; }
+  if (autoMode)          { reject("Blocked:AUTO ON");  return false; }
+  return true;
+}
+void cmdAngle(long a) {
+  if (a < ANGLE_MIN || a > ANGLE_MAX) { reject("Invalid angle"); return; }
+  if (!guardManual()) return;
+  if (mode == M_MANUAL && target == a) return;       // repeated command: ignore
+  mode = M_MANUAL; target = a; setMsg("Manual");
+}
+void cmdPreset(Mode m, int a) {
+  if (!guardManual()) return;
+  if (mode == m && target == a) return;              // repeated command: ignore
+  mode = m; target = a; setMsg(MODE_NAME[m]);
+}
+void applyAuto() {
+  if (!autoMode) { if (mode == M_EMERG && !manualEmerg) mode = M_MANUAL; return; }
+  if (manualEmerg) return;
+  if (cond == C_EMERG)      { mode = M_EMERG;  target = ANGLE_EMERG;  setMsg("Auto:EMERGENCY"); }
+  else if (cond == C_BREATH){ mode = M_BREATH; target = ANGLE_BREATH; setMsg("Auto:BREATHING"); }
+  else { if (mode == M_EMERG) mode = M_MANUAL; setMsg("Auto:holding"); }   // normal: keep position
+}
+void cmdEmergency() { manualEmerg = true; mode = M_EMERG; target = ANGLE_EMERG; setMsg("EMERGENCY"); }
+void cmdReset() { manualEmerg = false; mode = M_MANUAL; setMsg("Emergency reset"); applyAuto(); }
+void cmdAuto(bool on) { autoMode = on; setMsg(on ? "Auto ON" : "Auto OFF"); applyAuto(); }
+void cmdCond(Cond c) { cond = c; setMsg("Condition set"); applyAuto(); }
+void cmdSpeed(long s) { if (s < 1 || s > 10) { reject("Invalid speed"); return; } speedLevel = s; dirty = true; }
+
+// ---------- MQTT ----------
+void onMqtt(char* topic, byte* pl, unsigned int len) {
+  char v[24]; len = min(len, 23u); memcpy(v, pl, len); v[len] = 0;
+  for (char* p = v; *p; p++) *p = toupper(*p);
+  while (len && v[len - 1] <= ' ') v[--len] = 0;
+  const char* c = topic + strlen(tCmd);
+  char* end; long n = strtol(v, &end, 10); bool isNum = len && *end == 0;
+  if (!strcmp(c, "angle"))        { if (isNum) cmdAngle(n); else reject("Bad angle"); }
+  else if (!strcmp(c, "speed"))   { if (isNum) cmdSpeed(n); else reject("Bad speed"); }
+  else if (!strcmp(c, "auto"))    { cmdAuto(!strcmp(v, "ON") || !strcmp(v, "1")); }
+  else if (!strcmp(c, "condition")) {
+    if (!strcmp(v, "NORMAL")) cmdCond(C_NORMAL); else if (!strcmp(v, "BREATHING")) cmdCond(C_BREATH);
+    else if (!strcmp(v, "EMERGENCY")) cmdCond(C_EMERG); else reject("Bad condition"); }
+  else if (!strcmp(c, "mode")) {
+    if (!strcmp(v, "SLEEP")) cmdPreset(M_SLEEP, ANGLE_SLEEP);
+    else if (!strcmp(v, "BREATH")) cmdPreset(M_BREATH, ANGLE_BREATH);
+    else if (!strcmp(v, "EMERGENCY")) cmdEmergency();
+    else if (!strcmp(v, "RESET")) cmdReset(); else reject("Bad mode"); }
+}
+void publishStatus() {
+  if (!mqtt.connected()) return;
+  char b[300];
+  snprintf(b, sizeof(b),
+    "{\"angle\":%d,\"target\":%d,\"mode\":\"%s\",\"cond\":\"%s\",\"auto\":%s,\"moving\":%s,\"emergency\":%s,\"speed\":%d,\"msg\":\"%s\"}",
+    curAngle, target, MODE_NAME[mode], COND_NAME[cond], autoMode ? "true" : "false", moving ? "true" : "false",
+    emergencyActive() ? "true" : "false", speedLevel, msg);
+  mqtt.publish(tStatus, b); lastPub = millis(); dirty = false;
+}
+void networkTask() {
+  unsigned long now = millis();
+  if (WiFi.status() != WL_CONNECTED) return;
+  if (mqtt.connected()) { mqtt.loop(); return; }
+  if (now - lastNet < 5000) return;
+  lastNet = now;
+  char id[32]; snprintf(id, sizeof(id), "bed-%08lx", (unsigned long)esp_random());
+#ifdef MQTT_USER
+  bool ok = mqtt.connect(id, MQTT_USER, MQTT_KEY, tOnline, 0, true, "offline");
+#else
+  bool ok = mqtt.connect(id, tOnline, 0, true, "offline");   // last-will => dashboard sees "offline"
+#endif
+  if (ok) { char sub[72]; snprintf(sub, sizeof(sub), "%s#", tCmd); mqtt.subscribe(sub); mqtt.publish(tOnline, "online", true); dirty = true; }
+  Serial.println(ok ? "MQTT connected" : "MQTT connect failed (local control still active)");
+}
+
+// ---------- servo: gradual motion ----------
+void servoTask() {
+  unsigned long now = millis();
+  unsigned long iv = emergencyActive() ? EMERG_INTERVAL_MS : (70 - 6 * speedLevel);
+  if (now - lastStep < iv) return;
+  lastStep = now;
+  if (curAngle == target) { if (moving) { moving = false; dirty = true; } return; }
+  int step = emergencyActive() ? MAX_STEP_DEG : (speedLevel > 7 ? 2 : 1);
+  step = min(step, MAX_STEP_DEG); step = min(step, abs(target - curAngle));
+  curAngle = constrain(curAngle + (target > curAngle ? step : -step), ANGLE_MIN, ANGLE_MAX);
+  servo.write(curAngle);
+  if (!moving) { moving = true; dirty = true; }
+}
+
+// ---------- inputs ----------
+struct Btn { uint8_t pin; bool last, stable; unsigned long t; } btns[3] = {
+  { PIN_BTN_SLEEP, 1, 1, 0 }, { PIN_BTN_BREATH, 1, 1, 0 }, { PIN_BTN_EMERG, 1, 1, 0 } };
+void onButton(int i) {
+  if (i == 0) cmdPreset(M_SLEEP, ANGLE_SLEEP);
+  else if (i == 1) cmdPreset(M_BREATH, ANGLE_BREATH);
+  else { if (manualEmerg) cmdReset(); else cmdEmergency(); }   // emergency button toggles
+}
+void inputTask() {
+  unsigned long now = millis();
+  for (int i = 0; i < 3; i++) {
+    bool r = digitalRead(btns[i].pin);
+    if (r != btns[i].last) { btns[i].last = r; btns[i].t = now; }
+    if (now - btns[i].t > 40 && r != btns[i].stable) { btns[i].stable = r; if (!r) onButton(i); }
+  }
+  if (now - lastPot >= 50) {
+    lastPot = now;
+    potFilt = 0.8f * potFilt + 0.2f * analogRead(PIN_POT);
+    int a = map((int)potFilt, 0, 4095, ANGLE_MIN, ANGLE_MAX);
+    if (abs(a - potAnchor) >= POT_DEADBAND_DEG) { potAnchor = a; cmdAngle(a); }   // pot takes control only when turned
+  }
+}
+
+// ---------- indicators ----------
+void alertTask() {
+  unsigned long now = millis();
+  int level = emergencyActive() ? 2 : (cond != C_NORMAL ? 1 : 0);
+  bool red = level == 2 ? (now / 125) % 2 : (level == 1 ? (now / 500) % 2 : false);
+  digitalWrite(PIN_LED_RED, red);
+  digitalWrite(PIN_LED_GREEN, level == 0);
+  bool buz = (level == 2 && (now % 1000) < 200) || now < beepUntil;   // no sound during ordinary movement
+  BUZ_TONE(buz ? 2500 : 0);
+}
+void displayTask() {
+  if (millis() - lastDisp < 150) return;
+  lastDisp = millis();
+  const char* conn = WiFi.status() != WL_CONNECTED ? "NO WIFI" : (mqtt.connected() ? "MQTT OK" : "NO MQTT");
+  char b[24];
+  display.clearDisplay(); display.setTextColor(SSD1306_WHITE);
+  display.setTextSize(1); display.setCursor(0, 0); display.print("SMART BED");
+  display.setCursor(80, 0); display.print(conn);
+  display.drawFastHLine(0, 10, 128, SSD1306_WHITE);
+  display.setTextSize(3); display.setCursor(0, 15); display.printf("%2d", curAngle);
+  display.setTextSize(1); display.setCursor(40, 32); display.print("deg");
+  display.setCursor(70, 16); display.print(MODE_NAME[mode]);
+  display.setCursor(70, 26); display.print(autoMode ? "AUTO:ON" : "AUTO:OFF");
+  display.setCursor(70, 36); display.printf("Spd:%d", speedLevel);
+  display.setCursor(0, 46); display.printf("Pt(sim):%s", COND_NAME[cond]);
+  display.setCursor(0, 56);
+  if (moving) { snprintf(b, sizeof(b), "MOVING -> %d", target); display.print(b); } else display.print(msg);
+  display.display();
+}
+
+void setup() {
+  Serial.begin(115200);
+  pinMode(PIN_LED_GREEN, OUTPUT); pinMode(PIN_LED_RED, OUTPUT);
+  for (auto& b : btns) pinMode(b.pin, INPUT_PULLUP);
+  BUZ_INIT(); BUZ_TONE(0);
+  servo.setPeriodHertz(50); servo.attach(PIN_SERVO, 500, 2400); servo.write(0);   // bed starts at 0 deg
+  analogReadResolution(12);
+  potFilt = analogRead(PIN_POT); potAnchor = map((int)potFilt, 0, 4095, ANGLE_MIN, ANGLE_MAX);
+  Wire.begin(21, 22);
+  if (!display.begin(SSD1306_SWITCHCAPVCC, 0x3C)) Serial.println("OLED not found");
+  snprintf(base, sizeof(base), "bedctl/%s/", BED_ID);
+  snprintf(tStatus, sizeof(tStatus), "%sstatus", base);
+  snprintf(tOnline, sizeof(tOnline), "%sonline", base);
+  snprintf(tCmd, sizeof(tCmd), "%scmd/", base);
+  WiFi.mode(WIFI_STA); WiFi.begin(WIFI_SSID, WIFI_PASS);
+  mqtt.setServer(MQTT_HOST, MQTT_PORT); mqtt.setCallback(onMqtt);
+  mqtt.setBufferSize(384); mqtt.setSocketTimeout(2);
+}
+
+void loop() {
+  inputTask();
+  networkTask();
+  servoTask();
+  alertTask();
+  displayTask();
+  unsigned long now = millis();
+  if (mqtt.connected() && ((dirty && now - lastPub >= 150) || now - lastPub >= (moving ? 250 : 2000))) publishStatus();
+}
